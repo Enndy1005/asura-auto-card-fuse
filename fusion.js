@@ -5,16 +5,17 @@ const CONTRACT_TYPE = 103;
 const MODE = 3;
 const TAB = 0;
 const GRADES = ['common', 'uncommon', 'rare'];
-const NON_FUSIBLE_CARD_IDS = new Set([341034, 340034, 311068, 310068, 311027, 310027]);
 const CLEAR = 1;
 const ADD = 2;
 const OPTION = 5;
 const SLOT_COUNT = 4;
 const TIMEOUT = 4000;
+const GOLD_UNIT = 10000n;
+const FUSION_COST_GOLD = { common: 100n, uncommon: 500n, rare: 5000n };
 const INCOMING = { filter: { incoming: true } };
 const OUTGOING = { order: 100, filter: { incoming: false } };
 
-module.exports = function createFusion(mod, getCollection, freeSlots, isCard, collectionLimit, message) {
+module.exports = function createFusion(mod, getCollection, getBlacklist, freeSlots, isCard, collectionLimit, message) {
     const { dispatch, game } = mod;
     const { inventory } = game;
     let run = null;
@@ -22,6 +23,23 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
     let timer = null;
     let requestId = (randomBytes(4).readUInt32LE(0) >>> 1) || 1;
     let revision = 0;
+
+    function fusionCost(grade) {
+        return FUSION_COST_GOLD[GRADES[grade]] * GOLD_UNIT;
+    }
+
+    function formatMoney(amount) {
+        const gold = amount / GOLD_UNIT;
+        const silver = (amount % GOLD_UNIT) / 100n;
+        const copper = amount % 100n;
+        return gold.toLocaleString('en-US') + 'g ' +
+            String(silver).padStart(2, '0') + 's ' + String(copper).padStart(2, '0') + 'c';
+    }
+
+    function notEnoughGoldMessage(grade, gold, cost) {
+        return 'Not enough gold for ' + GRADES[grade] + ' fusion (have ' +
+            formatMoney(gold) + ', need ' + formatMoney(cost) + '). Fusion stopped.';
+    }
 
     function cancelTimer() {
         if (timer !== null) mod.clearTimeout(timer);
@@ -39,6 +57,13 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
     function finish() {
         cancelTimer();
         run = null;
+    }
+
+    function complete() {
+        if (!run) return;
+        const grade = GRADES[run.grade];
+        finish();
+        message(`Fusion of ${grade} cards completed.`);
     }
 
     function send(name, event) {
@@ -89,8 +114,14 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
     }
 
     function isEligible(item, { grade, checkCollection }) {
-        return isCard(item) && !NON_FUSIBLE_CARD_IDS.has(item.id) && String(item.data.rareGrade) === String(grade) &&
+        return isCard(item) && !getBlacklist()?.[item.id] && String(item.data.rareGrade) === String(grade) &&
             (!checkCollection || (getCollection()?.get(item.id) ?? 0) >= collectionLimit);
+    }
+
+    function insufficientCardsMessage({ grade }, remaining = false) {
+        return remaining
+            ? `Fewer than four eligible ${GRADES[grade]} card types remain.`
+            : `Fusion needs four eligible ${GRADES[grade]} card types.`;
     }
 
     function selectCards(criteria) {
@@ -139,6 +170,9 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
 
     function fuseSelection() {
         if (!verifyCards()) return;
+        if (run.gold < run.cost) {
+            return stop(notEnoughGoldMessage(run.grade, run.gold, run.cost));
+        }
         run.beforeRevision = revision;
         run.before = run.cards.map(card => inventory.dbids[card.dbid].amount);
         sendAction('result', START, { reserved: 0, option: OPTION },
@@ -167,7 +201,7 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
         const problem = inventoryProblem(run);
         if (problem) return stop(problem);
         run.cards = selectCards(run);
-        if (run.cards.length < SLOT_COUNT) return stop('Fewer than four eligible card types remain.');
+        if (run.cards.length < SLOT_COUNT) return stop(insufficientCardsMessage(run, true));
         run.left = Math.min(...run.cards.map(card => card.balance));
         addCard(0);
     }
@@ -178,6 +212,7 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
             return stop('The server returned no confirmed reward.');
         }
         for (const card of run.cards) card.balance--;
+        run.gold -= run.cost;
         run.left = Math.min(run.left - 1, event.remaining);
         if (run.left > 0) fuseSelection();
         else {
@@ -203,12 +238,18 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
             (inventory.dbids[card.dbid]?.amount ?? 0) < run.before[index])) return;
         const problem = inventoryProblem(run);
         if (problem) return stop(problem);
-        if (selectCards(run).length < SLOT_COUNT) return stop('Fewer than four eligible ' + GRADES[run.grade] + ' card types remain.');
+        if (selectCards(run).length < SLOT_COUNT) return complete();
         openTable();
     }
 
     function inventoryUpdated() {
         revision++;
+        if (run && inventory.money !== null && inventory.money !== undefined) {
+            try {
+                const observedGold = BigInt(inventory.money);
+                if (observedGold < run.gold) run.gold = observedGold;
+            } catch (_) { }
+        }
         restartWhenReady();
     }
 
@@ -311,6 +352,35 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
     inventory.on('update', inventoryUpdated);
     return {
         get busy() { return run !== null; },
+        goldStatus() {
+            let displayMoney = 'not loaded';
+            if (inventory.money !== null && inventory.money !== undefined) {
+                try {
+                    displayMoney = formatMoney(BigInt(inventory.money));
+                } catch (_) { }
+            }
+            return {
+                money: inventory.money,
+                displayMoney,
+                costs: Object.fromEntries(GRADES.map((grade, index) => [grade, FUSION_COST_GOLD[GRADES[index]]]))
+            };
+        },
+        debugCards(grade, checkCollection) {
+            const cards = new Map();
+            for (const item of inventory.bagOrPocketItems.filter(isCard)) {
+                if (grade !== null && String(item.data?.rareGrade) !== String(grade)) continue;
+                if (!cards.has(item.id)) cards.set(item.id, { id: item.id, grade: item.data?.rareGrade, amount: 0 });
+                cards.get(item.id).amount += item.amount;
+            }
+            return [...cards.values()].map(card => {
+                const registered = getCollection()?.get(card.id) ?? null;
+                let reason = 'eligible';
+                if (getBlacklist()?.[card.id]) reason = 'blacklisted';
+                else if (checkCollection && registered === null) reason = 'missing from collection data';
+                else if (checkCollection && registered < collectionLimit) reason = `registered ${registered}/${collectionLimit}`;
+                return { ...card, registered, reason };
+            });
+        },
         start(grade, checkCollection = false) {
             if (run) {
                 return message(run.cancelled || run.phase === 'closing'
@@ -321,10 +391,21 @@ module.exports = function createFusion(mod, getCollection, freeSlots, isCard, co
             const criteria = { grade, checkCollection };
             const problem = inventoryProblem(criteria);
             if (problem) return message(problem);
+            if (inventory.money === null || inventory.money === undefined) return message('Waiting for inventory gold data.');
             if (!game.me.gameId) return message('Your character has not loaded yet.');
-            if (selectCards(criteria).length < SLOT_COUNT) return message('Fusion needs four eligible ' + GRADES[grade] + ' card types.');
+            let gold;
+            try {
+                gold = BigInt(inventory.money);
+            } catch (_) {
+                return message('Waiting for inventory gold data.');
+            }
+            const cost = fusionCost(grade);
+            if (gold < cost) {
+                return message(notEnoughGoldMessage(grade, gold, cost));
+            }
+            if (selectCards(criteria).length < SLOT_COUNT) return message(insufficientCardsMessage(criteria));
 
-            run = { ...criteria, cancelled: false, restart: false, cards: null, action: null };
+            run = { ...criteria, cancelled: false, restart: false, cards: null, action: null, gold, cost };
             message('Starting fusion for ' + GRADES[grade] + ' cards.');
             openTable();
         },

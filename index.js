@@ -6,6 +6,7 @@ const globalShortcut = global.TeraProxy?.GUIMode ? require('electron').globalSho
 const COLLECTION_LIMIT = 20;
 const TIMEOUT = 4000;
 const REGISTER_DELAY = 100;
+const DEFAULT_BLACKLIST = [341034, 311068, 310068, 311027, 310027];
 const RARITY_NAMES = ['common', 'uncommon', 'rare'];
 const INCOMING = { filter: { incoming: true } };
 const OUTGOING = { order: 100, filter: { incoming: false } };
@@ -35,6 +36,9 @@ module.exports.NetworkMod = function CardFusion(mod) {
     const { inventory } = game;
     let collection = null;
     let checkCollection = Boolean(mod.settings?.collectionCheck);
+    if (!mod.settings.blacklist || typeof mod.settings.blacklist !== 'object' || Array.isArray(mod.settings.blacklist)) {
+        mod.settings.blacklist = Object.fromEntries(DEFAULT_BLACKLIST.map(id => [id, true]));
+    }
     let registration = null;
     let timer = null;
     let menuHotkey = mod.settings?.hotkey || DEFAULT_MENU_HOTKEY;
@@ -149,7 +153,7 @@ module.exports.NetworkMod = function CardFusion(mod) {
     const collectionError = unavailable.protocol || unavailable.collection;
     const fusionError = unavailable.protocol || unavailable.fusion;
     const registerError = collectionError || unavailable.register;
-    const fusion = !fusionError && createFusion(mod, () => collection, freeSlots, isCard, COLLECTION_LIMIT, message);
+    const fusion = !fusionError && createFusion(mod, () => collection, () => mod.settings.blacklist, freeSlots, isCard, COLLECTION_LIMIT, message);
 
     if (!collectionError) {
         mod.hook('S_CARD_DATA', 'raw', INCOMING, (_opcode, bytes) => {
@@ -222,10 +226,71 @@ module.exports.NetworkMod = function CardFusion(mod) {
     command.add('fusestop', () => {
         if (fusion) fusion.stop();
     });
+    function manageBlacklist(action, itemLink) {
+        action = String(action || '').toLowerCase();
+        if (action === 'list') {
+            const ids = Object.keys(mod.settings.blacklist).filter(id => mod.settings.blacklist[id]).map(Number).sort((a, b) => a - b);
+            if (!ids.length) return message('The fusion blacklist is empty.');
+            message('Cards in the fusion blacklist:');
+            ids.forEach(id => message(`Card ID ${id}.`));
+            return;
+        }
+        if (action !== 'add' && action !== 'remove') {
+            return message('Use cardfusion bl add [item link], cardfusion bl remove [item link], or cardfusion bl list.');
+        }
+
+        const match = String(itemLink || '').match(/#(\d+)@/);
+        if (!match) return message('Link an item from chat after cardfusion bl add or cardfusion bl remove.');
+        const id = Number(match[1]);
+        if (!Number.isSafeInteger(id) || id <= 0) return message('The linked item has an invalid ID.');
+
+        const blacklist = { ...mod.settings.blacklist };
+        if (action === 'add') {
+            if (blacklist[id]) return message(`Card ${id} is already in the fusion blacklist.`);
+            blacklist[id] = true;
+            mod.settings.blacklist = blacklist;
+            return message(`Card ${id} added to the fusion blacklist.`);
+        }
+        if (!blacklist[id]) return message(`Card ${id} is not in the fusion blacklist.`);
+        delete blacklist[id];
+        mod.settings.blacklist = blacklist;
+        message(`Card ${id} removed from the fusion blacklist.`);
+    }
     command.add('cardfusion', {
-        $default() { message(`${menuHotkey} / cardfusion menu (open menu), fuse 1 (common), fuse 2 (uncommon), fuse 3 (rare), fuse collection (toggle collection check), fusestop (stop fusion), cardfusion register (register fragments).`); },
+        $default() { message(`${menuHotkey} / cardfusion menu (open menu), fuse 1 (common), fuse 2 (uncommon), fuse 3 (rare), fuse collection (toggle collection check), cardfusion bl add/remove [item link] (manage fusion blacklist), cardfusion bl list, cardfusion debug [1|2|3|gold], fusestop, cardfusion register.`); },
         menu() { showMenu(); },
         reloadmenu() { reloadMenu(); },
+        bl(action, itemLink) { manageBlacklist(action, itemLink); },
+        debug(arg) {
+            if (arg === 'gold') {
+                if (!fusion) return message('Card diagnostic is unavailable. ' + fusionError);
+                const { money, displayMoney, costs } = fusion.goldStatus();
+                return message('Gold diagnostic: raw balance=' + (money === null || money === undefined ? 'not loaded' : String(money)) +
+                    '; displayed balance=' + displayMoney + '; costs common=' + costs.common.toLocaleString('en-US') +
+                    ' gold, uncommon=' + costs.uncommon.toLocaleString('en-US') + ' gold, rare=' + costs.rare.toLocaleString('en-US') + ' gold.');
+            }
+            let grade = null;
+            if (arg) {
+                if (!/^[1-3]$/.test(arg)) return message('Use cardfusion debug 1, 2, or 3.');
+                grade = Number(arg) - 1;
+            }
+            if (!fusion) return message(`Card diagnostic is unavailable. ${fusionError}`);
+            const cards = fusion.debugCards(grade, checkCollection);
+            const prioritized = cards.sort((a, b) => {
+                if (grade !== null) {
+                    const aMatch = String(a.grade) === String(grade);
+                    const bMatch = String(b.grade) === String(grade);
+                    if (aMatch !== bMatch) return aMatch ? -1 : 1;
+                }
+                return a.id - b.id;
+            });
+            message(`Card diagnostic: collection check ${checkCollection ? 'on' : 'off'}; data ${collection ? 'loaded' : 'not loaded'}.`);
+            if (!prioritized.length) return message('No card fragments found.');
+            prioritized.slice(0, 10).forEach(card => {
+                message(`ID ${card.id}: grade=${card.grade ?? '?'}, amount=${card.amount}, registered=${card.registered ?? '?'}, status=${card.reason}`);
+            });
+            if (prioritized.length > 10) message(`${prioritized.length - 10} more card types omitted.`);
+        },
         hotkey(arg) {
             if (!arg) return message(`Card Fusion menu hotkey: ${menuHotkey}`);
             const nextHotkey = arg.toLowerCase().split('+').map(part => part[0].toUpperCase() + part.slice(1)).join('+');
